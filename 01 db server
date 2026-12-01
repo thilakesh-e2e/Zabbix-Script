@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+# ---- CHANGE THESE ----
+ZBX_SERVER_IP="<<zabbix-server-private-ip>>"
+DB_PASS="<<strong-db-password>>"      # letters/numbers only, avoid ' / & | characters
+DB_NAME="zabbix"
+DB_USER="zabbix"
+# ----------------------
+
+apt update
+apt install -y postgresql postgresql-contrib ufw
+
+PG_VER=$(ls /etc/postgresql | head -n1)
+PG_DIR="/etc/postgresql/${PG_VER}/main"
+
+# Listen on the network
+sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" "${PG_DIR}/postgresql.conf"
+
+# Allow only the Zabbix server to connect to the zabbix DB (added once)
+HBA_LINE="host    ${DB_NAME}    ${DB_USER}    ${ZBX_SERVER_IP}/32    scram-sha-256"
+grep -qF "${HBA_LINE}" "${PG_DIR}/pg_hba.conf" || echo "${HBA_LINE}" >> "${PG_DIR}/pg_hba.conf"
+
+systemctl restart postgresql
+systemctl enable postgresql
+
+# Create DB user and database (skipped if they already exist)
+# Output is captured in a variable (instead of "| grep -q") to avoid SIGPIPE failures under pipefail
+ROLE_EXISTS=$(sudo -u postgres psql -tAc "select 1 from pg_roles where rolname='${DB_USER}'")
+if [ "${ROLE_EXISTS}" != "1" ]; then
+  sudo -u postgres psql -v pw="${DB_PASS}" <<SQL
+CREATE USER ${DB_USER} WITH PASSWORD :'pw';
+SQL
+fi
+DB_EXISTS=$(sudo -u postgres psql -tAc "select 1 from pg_database where datname='${DB_NAME}'")
+if [ "${DB_EXISTS}" != "1" ]; then
+  sudo -u postgres createdb -O "${DB_USER}" -E UTF8 "${DB_NAME}"
+fi
+
+# Firewall: SSH + PostgreSQL only from the Zabbix server
+ufw allow OpenSSH
+ufw allow from "${ZBX_SERVER_IP}" to any port 5432 proto tcp
+ufw --force enable
+
+echo "---- DB server ready ----"
+ss -tlnp | grep 5432
+sudo -u postgres psql -c "\l ${DB_NAME}"
