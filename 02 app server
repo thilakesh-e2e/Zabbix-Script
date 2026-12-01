@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+# ---- CHANGE THESE ----
+DB_HOST="<<db-server-private-ip>>"
+DB_PASS="<<same-password-used-on-db-server>>"   # letters/numbers only, avoid ' / & | characters
+DB_NAME="zabbix"
+DB_USER="zabbix"
+TZ_NAME="Asia/Kolkata"                          # <<your-timezone>>
+# ----------------------
+
+cd /root
+
+# Zabbix 8.0 LTS repo (Ubuntu 24.04)
+rm -f zabbix-release_latest+ubuntu24.04_all.deb
+wget https://repo.zabbix.com/zabbix/8.0/release/ubuntu/pool/main/z/zabbix-release/zabbix-release_latest+ubuntu24.04_all.deb
+dpkg -i zabbix-release_latest+ubuntu24.04_all.deb
+apt update
+
+# Packages (PostgreSQL client only, DB lives on the other server)
+apt install -y zabbix-server-pgsql zabbix-frontend-php php8.3-pgsql \
+  zabbix-nginx-conf zabbix-sql-scripts zabbix-agent2 postgresql-client ufw
+
+# Test connectivity to the DB server before doing anything else
+PGPASSWORD="${DB_PASS}" psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -c "select 1;"
+
+# Import initial schema (one time only; skipped if tables already exist)
+TABLES=$(PGPASSWORD="${DB_PASS}" psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -tAc \
+  "select count(*) from information_schema.tables where table_schema='public';")
+if [ "${TABLES}" -eq 0 ]; then
+  SQL_FILE=$(dpkg -L zabbix-sql-scripts | grep -E 'postgresql/server\.sql(\.gz)?$' | head -n1)
+  if [ -z "${SQL_FILE}" ]; then
+    echo "ERROR: could not find the PostgreSQL schema file in zabbix-sql-scripts"
+    exit 1
+  fi
+  echo "Importing schema from ${SQL_FILE}"
+  if [[ "${SQL_FILE}" == *.gz ]]; then
+    zcat "${SQL_FILE}" | PGPASSWORD="${DB_PASS}" psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}"
+  else
+    PGPASSWORD="${DB_PASS}" psql -h "${DB_HOST}" -U "${DB_USER}" -d "${DB_NAME}" -f "${SQL_FILE}"
+  fi
+else
+  echo "Schema already present (${TABLES} tables), skipping import."
+fi
+
+# Zabbix server config
+CONF=/etc/zabbix/zabbix_server.conf
+sed -i "s|^#\? \?DBHost=.*|DBHost=${DB_HOST}|" $CONF
+sed -i "s|^DBName=.*|DBName=${DB_NAME}|" $CONF
+sed -i "s|^DBUser=.*|DBUser=${DB_USER}|" $CONF
+sed -i "s|^#\? \?DBPassword=.*|DBPassword=${DB_PASS}|" $CONF
+
+# Nginx: serve the frontend on port 80
+sed -i 's/^#\s*listen\s*8080;/        listen 80;/' /etc/zabbix/nginx.conf
+sed -i 's/^#\s*server_name\s*example.com;/        server_name _;/' /etc/zabbix/nginx.conf
+rm -f /etc/nginx/sites-enabled/default
+
+# PHP timezone
+sed -i "s|^;\s*php_value\[date.timezone\].*|php_value[date.timezone] = ${TZ_NAME}|" /etc/zabbix/php-fpm.conf
+
+# Firewall
+ufw allow OpenSSH
+ufw allow 80/tcp
+ufw allow 10051/tcp   # tighten: ufw allow from <<agent-subnet>> to any port 10051 proto tcp
+ufw --force enable
+
+systemctl restart zabbix-server zabbix-agent2 nginx php8.3-fpm
+systemctl enable zabbix-server zabbix-agent2 nginx php8.3-fpm
+
+echo "---- Versions ----"
+zabbix_server --version | head -n 1
+echo "---- Status ----"
+systemctl is-active zabbix-server zabbix-agent2 nginx php8.3-fpm
