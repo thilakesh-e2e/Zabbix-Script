@@ -1,0 +1,57 @@
+# Troubleshooting
+
+## `zabbix_get` returns `ZBX_NOTSUPPORTED: Received empty response ... dropped connection because of access permissions`
+
+The agent is reachable but rejected the connection. Check, on the monitored server:
+
+```bash
+grep -E "^(Server|ServerActive|Hostname|TLSAccept|TLSConnect)=" /etc/zabbix/zabbix_agent2.conf
+grep -i rejected /var/log/zabbix/zabbix_agent2.log | tail -n 5
+ss -tlnp | grep 10050
+```
+
+Possible causes:
+
+1. **`Server=` does not contain the source IP** of the Zabbix server. Find the IP the agent sees with `ip route get <<agent-ip>>` on the Zabbix server (use the `src` value).
+2. **TLS is enforced** (`TLSAccept=cert` or `psk`), so plain `zabbix_get` is dropped.
+3. **A different agent owns port 10050** (see next section).
+
+## Agent 2 keeps restarting: `bind: address already in use`
+
+Log line:
+```
+Cannot start server listener: failed getting listener: Listen failed: listen tcp 0.0.0.0:10050: bind: address already in use.
+```
+
+An old **Zabbix Agent v1** (`zabbix_agentd`, package `zabbix-agent`) is holding port 10050 with its own config (`/etc/zabbix/zabbix_agentd.conf`), often left over from an image or template. Edits to `zabbix_agent2.conf` are never loaded.
+
+```bash
+ss -tlnp | grep 10050                 # shows zabbix_agentd as the owner
+dpkg -l | grep -i zabbix              # zabbix-agent and zabbix-agent2 both installed
+systemctl disable --now zabbix-agent
+apt remove -y zabbix-agent
+systemctl restart zabbix-agent2
+ss -tlnp | grep 10050                 # should now show zabbix_agent2
+```
+
+## Host shows a grey/red ZBX icon in the frontend
+
+- Host name in the frontend must match `Hostname=` in the agent config exactly (needed for active checks).
+- Agent interface IP/port must be correct (`<<agent-ip>>:10050`).
+- Firewall: `ufw status` on the agent must allow 10050 from the Zabbix server; check cloud security groups too.
+- Logs: `/var/log/zabbix/zabbix_agent2.log` (agent) and `/var/log/zabbix/zabbix_server.log` (server).
+
+## Useful checks
+
+```bash
+# Zabbix server
+systemctl is-active zabbix-server zabbix-agent2 nginx php8.3-fpm
+tail -f /var/log/zabbix/zabbix_server.log
+
+# DB server: connections from the Zabbix server
+sudo -u postgres psql -c "select client_addr, state from pg_stat_activity where datname='zabbix';"
+
+# Test an agent from the Zabbix server
+zabbix_get -s <<agent-ip>> -k agent.ping
+zabbix_get -s <<agent-ip>> -k system.cpu.load
+```
